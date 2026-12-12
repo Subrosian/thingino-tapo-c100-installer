@@ -1,0 +1,378 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+if [[ $EUID == 0 ]]; then
+	echo 'Run as your normal user, not root.' >&2; exit 1
+fi
+if ! command -v python3 >/dev/null || ! python3 -c 'import serial' 2>/dev/null; then
+	read -r -p 'Install Python/pyserial on Debian or Ubuntu? [y/N] ' answer
+	[[ $answer == [yY] ]] || exit 1
+	sudo apt-get update
+	sudo apt-get install -y python3 python3-serial util-linux coreutils
+fi
+if ! command -v sfdisk >/dev/null || ! command -v mkfs.vfat >/dev/null || ! command -v udevadm >/dev/null; then
+	read -r -p 'Install SD formatting tools on Debian or Ubuntu? [y/N] ' answer
+	[[ $answer == [yY] ]] || exit 1
+	sudo apt-get install -y fdisk dosfstools udev
+fi
+# The embedded Python handles serial protocol, validation and inventory.
+exec python3 - "$@" 3<&0 <<'PY'
+import argparse, csv, datetime, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, urllib.request, zlib
+import serial
+N=8388608
+ROOT=pathlib.Path.home()/'thingino-backups'
+TAG='firmware-2026-11-05'
+BASE='https://github.com/themactep/thingino-firmware/releases/download/'+TAG+'/'
+TTY=os.fdopen(3,'r')
+PROMPT=re.compile(rb'(?m)^(?:[\w .:/()-]{0,55})[>#] ?\s*\Z')
+BAD=re.compile(r'(?im)unknown command|not supported|\bfailed\b|\berror\b|\btimeout\b|\busage:|\bnot found\b')
+
+COLOR=sys.stdout.isatty() and not os.environ.get('NO_COLOR') and os.environ.get('TERM')!='dumb'
+VERBOSE=False
+STAGES=('Camera & firmware','Read stock firmware','Detect SD & verify backup','Identify & archive','Prepare installation SD','Flash & verify','First boot')
+def paint(s,code): return '\033['+code+'m'+s+'\033[0m' if COLOR else s
+def stage(n):
+	print('\n  '+paint('Tapo C100 → Thingino','1;36')+'  '+paint(f'{n}/{len(STAGES)}','2'))
+	print('  '+paint('━'*n+'─'*(len(STAGES)-n),'36')+'  '+paint(STAGES[n-1],'1'),flush=True)
+def ok(s): print('  '+paint('✓','32')+' '+s,flush=True)
+def info(s): print('  '+paint('›','36')+' '+s,flush=True)
+def ask(s):
+	print('  '+paint(s,'1')+' ',end='',flush=True)
+	x=TTY.readline()
+	if not x: raise EOFError('Input closed')
+	return x.strip()
+
+def require(ok,msg):
+	if not ok: raise RuntimeError(msg)
+
+def run(*args):
+	return subprocess.check_output(args)
+
+def sha(b): return hashlib.sha256(b).hexdigest()
+def crc(b): return '%08x'%(zlib.crc32(b)&0xffffffff)
+def private(p):
+	p.mkdir(mode=0o700,parents=True,exist_ok=True)
+	require(p.is_dir() and not p.is_symlink() and p.stat().st_uid==os.getuid(), 'Unsafe archive directory: '+str(p))
+	p.chmod(0o700)
+
+def firmware(name):
+	cache=ROOT/'.firmware-cache'/TAG
+	private(cache)
+	url=BASE+name
+	def fetch(u, limit):
+		with urllib.request.urlopen(urllib.request.Request(u,headers={'User-Agent':'C100-batch-installer'}),timeout=60) as r:
+			data=r.read(limit+1)
+		require(len(data)<=limit,'Download too large')
+		return data
+	# Fetch published checksum every time; do not trust an unverified cache.
+	checksum=fetch(url+'.sha256sum',65536).decode('ascii')
+	matches=re.findall(r'(?im)^([0-9a-f]{64})\s+\*?([^\r\n]+)',checksum)
+	digests=[h.lower() for h,f in matches if pathlib.PurePosixPath(f.strip()).name==name]
+	require(len(digests)==1,'No unique matching upstream SHA-256 checksum')
+	p=cache/name
+	if p.is_file() and not p.is_symlink() and sha(p.read_bytes())==digests[0]:
+		data=p.read_bytes(); print('Using verified cached firmware.')
+	else:
+		print('Downloading '+url,flush=True); data=fetch(url,N)
+		require(len(data)==N and sha(data)==digests[0],'Firmware length/checksum mismatch')
+		p.write_bytes(data)
+	require(len(data)==N,'Firmware is not 8 MiB')
+	return data,url
+
+class UART:
+	def __init__(self,port,log):
+		self.s=serial.Serial(port,115200,timeout=.05,write_timeout=2,exclusive=True, rtscts=False,dsrdtr=False,xonxoff=False)
+		self.log=log; self.prompt=None
+	def close(self): self.s.close()
+	def send(self,b): self.s.write(b); self.s.flush()
+	def get(self):
+		b=self.s.read(max(1,self.s.in_waiting))
+		if b:
+			self.log.write(b); self.log.flush()
+		return b
+	def boot(self):
+		print('Apply camera power now; waiting for autoboot (60 seconds).',flush=True)
+		end=time.monotonic()+60; buf=b''; sent=0; armed=False
+		while time.monotonic()<end:
+			buf+=self.get(); buf=buf[-32768:]
+			if b'Autobooting' in buf: armed=True
+			if armed and sent<6 and not PROMPT.search(buf):
+				self.send(b'slp'); sent+=1; time.sleep(.08)
+			m=PROMPT.search(buf)
+			if m and armed:
+				self.prompt=m.group().strip(); break
+		else: raise RuntimeError('No U-Boot prompt detected; inspect UART log and retry from power off')
+		# Clear partial input and prove this is U-Boot, not a Linux shell.
+		self.send(b'\x03\r'); time.sleep(.25)
+		while self.s.in_waiting: self.get()
+		out=self.cmd('help',check=False)
+		require(re.search(r'(?m)^sf\s',out) and re.search(r'(?m)^mmc\s',out),'Not a recognized U-Boot shell')
+		return out
+	def cmd(self,command,expect=None,timeout=25,check=True):
+		info(command); self.send(command.encode()+b'\r'); buf=b''; end=time.monotonic()+timeout
+		while time.monotonic()<end:
+			buf+=self.get()
+			if buf.rstrip().endswith(self.prompt) and b'\n' in buf:
+				out=buf.decode('ascii','replace').replace('\r','')
+				# Require the command echo so a stale prompt cannot count as success.
+				if command not in out: continue
+				if VERBOSE: print(out.strip(),flush=True)
+				if check: require(not BAD.search(out),'U-Boot reported an error: '+command)
+				if expect: require(re.search(expect,out,re.I|re.M),'Unexpected response: '+command)
+				ok('Command completed'); return out
+		raise RuntimeError('Timed out waiting for command completion: '+command)
+	def probe(self):
+		self.cmd('sf probe 0',r'(?:\b8\s*Mi?B\b|\b8192\s*Ki?B\b|\b8388608\s*bytes\b|SF:\s*Detected\s+XM25QH64C\b)')
+	def readflash(self,addr):
+		self.cmd('sf read '+addr+' 0 0x800000',r'8388608\s+bytes.*Read:\s*OK',120)
+	def crc(self,addr):
+		out=self.cmd('crc32 '+addr+' 0x800000',r'==>\s*[0-9a-f]{8}',120)
+		return re.search(r'==>\s*([0-9a-f]{8})',out,re.I).group(1).lower()
+
+# Track media insertion, including a card inserted into an already attached empty reader.
+# Backup selection is read-only and requires the exact camera-side CRC before acceptance.
+def disks():
+	rows=json.loads(run('lsblk','-a','-J','--tree','-b','-o','PATH,TYPE,RM,TRAN,SIZE,FSTYPE,MOUNTPOINTS,MAJ:MIN'))['blockdevices']
+	return {r['path']:r for r in rows if r['type']=='disk'}
+def eligible(r):
+	return (str(r.get('rm')).lower() in ('1','true') or r.get('tran')=='usb' or re.fullmatch(r'/dev/mmcblk[0-9]+',r['path'])) and int(r.get('size') or 0)>=N+8192
+def signature(r): return (r.get('maj:min'),r.get('size'))
+def new_media(before,current):
+	return [r for p,r in current.items() if eligible(r) and (p not in before or signature(r)!=signature(before[p]))]
+def read_backup(d):
+	return run('sudo','-n','dd','if='+d['path'],'bs=512','skip=16','count=16384','iflag=fullblock','status=none')
+def insert_card(message,expected_crc=None):
+	# Snapshot before instructing insertion; unchanged host disks never qualify.
+	before=disks()
+	info(message+' No Enter needed after insertion.')
+	info('Waiting for new media (up to 5 minutes; Ctrl-C cancels).')
+	end=time.monotonic()+300; seen={}; last=None; stable=0; report=0
+	while time.monotonic()<end:
+		current=disks()
+		if expected_crc is not None and time.monotonic()>=report:
+			info('Visible disks: '+(', '.join(f"{p} ({r.get('size')} bytes, eligible={eligible(r)})" for p,r in current.items()) or 'none'))
+			report=time.monotonic()+15
+		# A removed card can be reinserted with the same device path and size.
+		before={p:r for p,r in before.items() if p in current and signature(r)==signature(current[p])}
+		candidates=([r for r in current.values() if eligible(r)] if expected_crc is not None else new_media(before,current))
+		key=tuple(sorted((r['path'],signature(r)) for r in candidates))
+		stable=stable+1 if key==last else 0; last=key
+		if stable>=2 and candidates:
+			if expected_crc is None:
+				require(len(candidates)==1,'Multiple new disks; remove extras and restart safely')
+				d=candidates[0]; ok('Detected '+d['path']+' ('+str(d['size'])+' bytes)'); return d
+			for d in candidates:
+				k=(d['path'],signature(d))
+				if k in seen and time.monotonic()-seen[k]<8: continue
+				info('Checking '+d['path']+' against camera CRC32 '+expected_crc)
+				try: stock=read_backup(d)
+				except subprocess.CalledProcessError:
+					info('Read unavailable; retrying (check reader and sudo permissions).'); continue
+				if len(stock)==N and len(set(stock))>1 and crc(stock)==expected_crc:
+					# Return the very bytes verified, not a second read from a possibly swapped card.
+					ok('Backup media detected: '+d['path']); ok('Camera and host CRC32 match: '+expected_crc); return d,stock
+				seen[k]=time.monotonic(); info('CRC mismatch; not the expected backup. Remove it and insert the correct card.')
+		seen={k:v for k,v in seen.items() if k in {(r['path'],signature(r)) for r in candidates}}
+		time.sleep(.75)
+	raise RuntimeError('No matching SD card detected within 5 minutes. No camera flash attempted in this stage.')
+
+def device_mac(log,stock):
+	# All addresses are candidates only; label is authoritative.
+	pattern=rb'(?i)(?<![0-9a-f])(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![0-9a-f])'
+	found=set()
+	for data in (log,stock):
+		for m in re.findall(pattern,data):
+			v=re.sub(rb'[:-]',b'',m).decode().upper()
+			if v not in ('000000000000','FFFFFFFFFFFF','000023344568') and not int(v[:2],16)&1: found.add(v)
+	found=sorted(found)
+	for i,m in enumerate(found[:30],1): print(f'{i}) {m}')
+	while True:
+		x=ask('Enter candidate NUMBER only if it matches the bottom label, or enter the label MAC:')
+		if x.isdigit() and 1<=int(x)<=min(30,len(found)): x=found[int(x)-1]
+		x=re.sub(r'[:-]','',x).upper()
+		if re.fullmatch(r'[0-9A-F]{12}',x) and x not in ('000000000000','FFFFFFFFFFFF','000023344568') and not int(x[:2],16)&1: return x,found
+		print('Invalid MAC address.')
+
+def disk_token(d):
+	# Linux disk sequence changes when a block device is replaced.
+	p=pathlib.Path('/sys/class/block')/pathlib.Path(d['path']).name
+	return (signature(d), (p/'diskseq').read_text().strip())
+
+def descendants(r):
+	yield r
+	for child in r.get('children',[]): yield from descendants(child)
+
+def prepare_card(d,data,work,stock,resuming=False):
+	path=d['path']; token=disk_token(d)
+	require(eligible(d) and not re.fullmatch(r'/dev/mmcblk[0-9]+boot[0-9]+',path),'Not eligible removable media')
+	def current():
+		r=disks().get(path)
+		require(r is not None and disk_token(r)==token,'SD device changed; stopping')
+		for node in descendants(r):
+			require(node['type'] in ('disk','part'),'Card contains active mapped storage')
+			holders=pathlib.Path('/sys/class/block')/pathlib.Path(node['path']).name/'holders'
+			require(holders.is_dir() and not any(holders.iterdir()),'Card has active block device holders')
+			for m in node.get('mountpoints') or []:
+				if m: require(m.startswith(('/media/','/run/media/')),'Refusing disk with non-removable mount: '+m)
+		return r
+	def unmount():
+		for node in reversed(list(descendants(current()))):
+			if any(node.get('mountpoints') or []): subprocess.check_call(['sudo','umount',node['path']])
+		for node in descendants(current()): require(not any(node.get('mountpoints') or []),'Card still mounted')
+	# Verify the archived bytes again, and require the exact same bytes on the card.
+	require((work/'stock.bin').read_bytes()==stock and (work/'stock.sha256').read_text().split()[0]==sha(stock),'Archived backup verification failed')
+	current()
+	if not resuming:
+		require(read_backup(d)==stock,'SD no longer contains the verified backup')
+		info('Reusing verified backup SD '+path+'; all SD contents will be erased.')
+	else:
+		info('Resume: archived backup verified; selected installation SD '+path+'; ALL SD contents will be erased.')
+	confirmation='FORMAT '+path if resuming else 'FORMAT'
+	require(ask('Type '+confirmation+' to format the selected card as MBR/FAT32:')==confirmation,'Cancelled')
+	subprocess.check_call(['sudo','-v']); unmount(); current()
+	if not resuming: require(read_backup(d)==stock,'SD contents changed before formatting')
+	os.sync()  # Flush the archived backup before destroying the SD copy.
+	current()
+	# Normal mode requires backup-matched media; resume requires newly inserted media and exact path confirmation.
+	subprocess.run(['sudo','sfdisk','--wipe','always','--wipe-partitions','always',path],input=b'label: dos\nunit: sectors\n\nstart=2048, type=c\n',check=True)
+	subprocess.check_call(['sudo','udevadm','settle'])
+	end=time.monotonic()+60
+	while True:
+		r=current(); parts=[p for p in r.get('children',[]) if p['type']=='part']
+		if len(parts)==1 and os.path.exists(parts[0]['path']): break
+		require(time.monotonic()<end,'New partition not detected; check lsblk --tree and keep the archived backup'); time.sleep(.5)
+	part=parts[0]['path']; unmount(); current()
+	subprocess.check_call(['sudo','mkfs.vfat','-F','32','-n','THINGINO',part])
+	subprocess.check_call(['sudo','udevadm','settle']); unmount(); current()
+	with tempfile.TemporaryDirectory(prefix='thingino-sd-') as mount:
+		f=str(pathlib.Path(mount)/'upg.bin')
+		subprocess.check_call(['sudo','mount','-t','vfat','-o','rw,umask=077,nosuid,nodev,noexec',part,mount])
+		try:
+			# Write the verified bytes as root, not as the unprivileged Python user.
+			subprocess.run(['sudo','tee',f],input=data,stdout=subprocess.DEVNULL,check=True)
+			os.sync()
+		finally: subprocess.check_call(['sudo','umount',mount])
+		current()
+		subprocess.check_call(['sudo','mount','-t','vfat','-o','ro,umask=077,nosuid,nodev,noexec',part,mount])
+		try:
+			actual=subprocess.check_output(['sudo','cat',f])
+			require(len(actual)==len(data) and sha(actual)==sha(data),'SD firmware verification failed')
+		finally: subprocess.check_call(['sudo','umount',mount])
+	ok('MBR/FAT32 card prepared; firmware SHA-256 verified after remount')
+
+def one(port,resume=None):
+	if resume is not None:
+		work=pathlib.Path(resume).expanduser().resolve()
+		require(work.parent==ROOT.resolve() and work.name.startswith('.pending-'), 'Select a pending archive inside ~/thingino-backups')
+		status=work/'status.txt'
+		require(status.read_text().strip()=='backup pending','Archive is not in backup pending state')
+		meta=json.loads((work/'device.json').read_text()); rev=meta['hardware']; variant=meta['variant']; url=meta['firmware_url']
+		log=(work/'uart.log').read_text(errors='replace')
+		matches=re.findall(r'==>\s*([0-9a-f]{8})',log,re.I)
+		require(len(matches)==1 and re.search(r'16384\s+blocks\s+writ(?:e|ten):\s*OK',log,re.I),'No confirmed SD write and unique camera CRC in pending UART log')
+		stock_crc=matches[0].lower(); mode='2'; data=None
+		info('Recovering backup only; camera flash will not be touched. CRC32: '+stock_crc)
+	else:
+		stage(1)
+		rev=ask('Hardware revision (4.20, 4.26, 4.60, 4.80, 5.0, 5.4, 5.6):').lower().removeprefix('v')
+		if rev in ('4.20','4.26','4.60','4.80'): variant='t31l_sc2336_rtl8188ftv'
+		elif rev in ('5.0','5.4','5.6'): variant='t23n_sc2336p_wq9001'
+		else: raise RuntimeError('Unsupported/unknown revision')
+		mode=ask('Mode: [1] backup + flash (default), [2] backup only:') or '1'
+		require(mode in ('1','2'),'Invalid mode')
+		data=url=None
+		if mode=='1': data,url=firmware('thingino-tplink_tapo_c100_'+variant+'.bin')
+		work=pathlib.Path(tempfile.mkdtemp(prefix='.pending-',dir=ROOT)); print('Run archive: '+str(work))
+		status=work/'status.txt'; status.write_text('backup pending\n')
+		meta={'hardware':rev,'variant':variant,'port':port,'firmware_url':url,'started_utc':datetime.datetime.now(datetime.timezone.utc).isoformat()}
+		(work/'device.json').write_text(json.dumps(meta,indent=2)+'\n')
+		stage(2)
+		ask('Camera OFF, connect 3.3V UART (no VCC), insert disposable BACKUP SD. Press Enter when ready.')
+		require(ask('Backup SD contents will be destroyed. Type BACKUP:')=='BACKUP','Cancelled')
+		with (work/'uart.log').open('ab') as log:
+			u=UART(port,log)
+			try:
+				u.boot(); u.cmd('printenv',check=False); require(not ('t23' in u.prompt.decode().lower() and not variant.startswith('t23')), 'T23 bootloader does not match selected revision'); u.probe()
+				u.cmd('mw.b 0x80600000 0xff 0x800000'); u.readflash('0x80600000'); stock_crc=u.crc('0x80600000')
+				u.cmd('mmc dev 0'); u.cmd('mmc erase 0x10 0x4000',r'16384\s+blocks\s+erase(?:d)?:\s*OK',180)
+				u.cmd('mmc write 0x80600000 0x10 0x4000',r'16384\s+blocks\s+writ(?:e|ten):\s*OK',180)
+			finally: u.close()
+	stage(3)
+	subprocess.check_call(['sudo','-v'])
+	d,stock=insert_card('Power OFF camera, remove backup SD and insert it into the Linux reader.',stock_crc)
+	(work/'stock.bin').write_bytes(stock)
+	require(len(stock)==N and len(set(stock))>1 and crc(stock)==stock_crc,'Backup invalid or camera/host CRC mismatch; no flash attempted')
+	(work/'stock.sha256').write_text(sha(stock)+'  stock.bin\n'); status.write_text('backup verified against camera CRC32\n')
+	ok('SHA-256 saved: '+sha(stock))
+	stage(4)
+	mac,found=device_mac((work/'uart.log').read_bytes(),stock)
+	meta.update(factory_mac=mac,stock_crc32=stock_crc,stock_sha256=sha(stock),mac_candidates=found)
+	(work/'device.json').write_text(json.dumps(meta,indent=2)+'\n')
+	parent=ROOT/mac; private(parent)
+	final=parent/(datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+work.name.split('-')[-1])
+	require(not final.exists(),'Archive collision'); work.rename(final); work=final; status=work/'status.txt'; print('Verified archive: '+str(work))
+	if mode=='2': return
+	(work/'upg.bin').write_bytes(data); (work/'firmware.sha256').write_text(sha(data)+'  upg.bin\n')
+	finish(port,work,mac,stock,stock_crc,data,d)
+
+def resume_flash(port,archive):
+	work=pathlib.Path(archive).expanduser().resolve()
+	require(work.parent.parent==ROOT.resolve() and re.fullmatch(r'[0-9A-F]{12}',work.parent.name),'Select a MAC-specific run directory inside ~/thingino-backups')
+	require((work/'status.txt').read_text().strip()=='backup verified against camera CRC32','Archive is not in verified backup state')
+	meta=json.loads((work/'device.json').read_text()); mac=meta['factory_mac']; stock=(work/'stock.bin').read_bytes(); stock_crc=meta['stock_crc32']
+	require(mac==work.parent.name and len(stock)==N and crc(stock)==stock_crc and sha(stock)==meta['stock_sha256'],'Archived backup mismatch')
+	variant=meta['variant']; require(variant in ('t23n_sc2336p_wq9001','t31l_sc2336_rtl8188ftv'),'Unknown firmware profile')
+	data,url=firmware('thingino-tplink_tapo_c100_'+variant+'.bin')
+	require((work/'upg.bin').read_bytes()==data,'Firmware differs from archived image')
+	require((work/'stock.sha256').read_text().split()[0]==sha(stock),'Archived checksum file mismatch')
+	stage(3); ok('Archived backup verified: '+stock_crc); info('Raw backup on SD is not required in resume mode.')
+	ask('Remove installation SD from Linux reader now, then press Enter. Reinsert only when prompted.')
+	d=insert_card('Insert disposable installation SD into Linux reader.')
+	finish(port,work,mac,stock,stock_crc,data,d,resuming=True)
+
+def finish(port,work,mac,stock,stock_crc,data,d,resuming=False):
+	status=work/'status.txt'
+	stage(5)
+	prepare_card(d,data,work,stock,resuming=resuming)
+	stage(6)
+	ask('Move installation SD to SAME camera, keep camera OFF, press Enter.')
+	with (work/'uart.log').open('ab') as log:
+		u=UART(port,log)
+		try:
+			u.boot(); u.probe(); u.readflash('0x80600000'); require(u.crc('0x80600000')==stock_crc,'Camera flash differs from backed-up device; stopping')
+			u.cmd('mmc rescan'); u.cmd('fatls mmc 0:1',r'upg\.bin'); u.cmd('fatload mmc 0:1 0x82000000 upg.bin',r'8388608\s+bytes\s+read',120)
+			require(u.crc('0x82000000')==crc(data),'Camera RAM image CRC mismatch')
+			# Test readback buffer before erasing, and confirm CRC did not change.
+			u.cmd('mw.b 0x80600000 0xff 0x800000'); require(u.crc('0x82000000')==crc(data),'RAM buffers overlap or image changed')
+			require(ask('Ready to erase camera '+mac+'. Type FLASH:')=='FLASH','Cancelled')
+			status.write_text('FLASH IN PROGRESS - DO NOT POWER OFF\n')
+			u.cmd('sf erase 0 0x800000',r'(?:8388608\s+bytes.*Erased:\s*OK|SF:.*erase.*OK)',240)
+			u.cmd('sf write 0x82000000 0 0x800000',r'8388608\s+bytes.*Written:\s*OK',240)
+			u.readflash('0x80600000'); require(u.crc('0x80600000')==crc(data),'Flash CRC mismatch')
+			u.cmd('cmp.b 0x80600000 0x82000000 0x800000',r'Total of 8388608 byte\(s\) were the same',180)
+			status.write_text('flash verified; first boot not yet confirmed\n'); u.send(b'reset\r')
+			print('Flash verified. Capturing first boot for 45 seconds.',flush=True)
+			end=time.monotonic()+45
+			while time.monotonic()<end: u.get()
+		finally: u.close()
+	stage(7)
+	print('Connect to Thingino Wi-Fi and open http://172.16.0.1. Restore label MAC '+mac+' in Settings > Network if desired.')
+	if ask('Did Thingino boot successfully? [y/N]').lower()=='y': status.write_text('flash verified; first boot user confirmed\n')
+
+p=argparse.ArgumentParser(description='Automated Tapo C100 UART/SD installer v4.8'); p.add_argument('--port',default='/dev/ttyUSB0'); p.add_argument('--verbose',action='store_true',help='Show raw UART responses'); p.add_argument('--recover-backup',metavar='PENDING_DIR',help='Recover an already-written backup without UART or flashing'); p.add_argument('--resume-flash',metavar='RUN_DIR',help='Resume a verified archive using a freshly inserted disposable installation SD'); args=p.parse_args(); VERBOSE=args.verbose
+try:
+	private(ROOT)
+	if args.recover_backup:
+		subprocess.check_call(['sudo','-v']); one(args.port,args.recover_backup); sys.exit(0)
+	require(os.path.exists(args.port),'Serial port missing: '+args.port)
+	require(os.access(args.port,os.R_OK|os.W_OK),'Serial permission denied; add user to dialout and log out/in')
+	subprocess.check_call(['sudo','-v'])
+	if args.resume_flash:
+		resume_flash(args.port,args.resume_flash); sys.exit(0)
+	while True:
+		one(args.port)
+		if ask('Process another camera? [y/N]').lower()!='y': break
+except (Exception,KeyboardInterrupt) as e:
+	print('\nSTOPPED: '+str(e)+'\nIf flash erase started, KEEP CAMERA POWERED and do not reset. Inspect status.txt and uart.log.',file=sys.stderr)
+	sys.exit(1)
+PY
