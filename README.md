@@ -28,11 +28,11 @@ AI-generated code can contain bugs or incorrect assumptions. Review the source a
 - Full 8 MiB factory SPI flash backup, with camera-to-host CRC32 verification and a saved SHA-256 checksum.
 - Automatic SD card detection and reuse of the backup card for installation.
 - Automatic MBR partitioning, FAT32 formatting, firmware copying and read-back verification.
-- Factory MAC address candidate detection, with confirmation against the physical camera label.
+- Automatic selection of a unique MAC candidate; manual selection or entry when ambiguous or missing. The physical label remains authoritative.
 - MAC-specific, timestamped backup directories for multiple cameras.
 - Camera flash CRC32 comparison against the archived backup before erasure.
 - Automated flashing, full read-back comparison and reboot.
-- Backup-only mode, interrupted-backup recovery and pre-flash resume support.
+- Interrupted-backup recovery and pre-flash resume support.
 - Colored stage indicators and persistent UART logs; verbose mode for troubleshooting.
 
 ## Hardware compatibility
@@ -97,17 +97,17 @@ To specify a different serial port or enable verbose UART output:
 
 ### Installation workflow
 
-1. Select the camera's hardware revision and choose **Backup + flash** or **Backup only**.
+1. Select the camera's hardware revision. Normal runs always back up and flash.
 2. Connect UART, insert a disposable microSD card into the powered-off camera and follow the power-on prompt. Type `BACKUP` when requested; the card's contents will be destroyed.
 3. The installer interrupts U-Boot, reads the factory flash, calculates its CRC32 and writes the backup to the SD card.
 4. Power off the camera and move the SD card to the computer. The installer automatically detects and verifies the backup.
-5. Confirm the factory MAC against the label on the bottom of the camera. The archive is saved before the card is reformatted.
+5. A unique MAC candidate is selected automatically; if none or multiple are found, select or enter the label MAC. The archive is saved before the card is reformatted.
 6. In normal installation mode, authorize formatting by typing `FORMAT` when prompted. The installer creates an MBR/FAT32 installation card and verifies the copied Thingino image.
 7. Move the SD card back into the **same** powered-off camera and follow the prompts. The installer verifies the camera's original flash and loaded firmware image before requesting `FLASH`.
 8. Once authorized, the installer erases, writes and verifies the camera flash, reboots the camera and captures first-boot output.
 9. Confirm that Thingino actually booted, configure Wi-Fi and optionally restore the original factory MAC in Thingino's network settings. Process another camera if desired.
 
-The installer is automated, not unattended: physical card transfers, power cycling, hardware/MAC confirmation and destructive-operation approvals are still required.
+The installer is automated, not unattended: physical card transfers, power cycling, hardware selection and ambiguous MAC resolution and destructive-operation approvals are still required.
 
 ### First boot
 
@@ -115,7 +115,7 @@ Follow the upstream Thingino setup instructions. The installer directs you to co
 
 ## Backups and batch installations
 
-Backups are stored privately under `~/thingino-backups/`, organized by confirmed factory MAC (uppercase, without separators) and a unique UTC timestamp/run suffix. Repeated runs do not overwrite earlier backups.
+Backups are stored privately under `~/thingino-backups/`, organized by detected or manually entered factory MAC (uppercase, without separators) and a unique UTC timestamp/run suffix. Repeated runs do not overwrite earlier backups.
 
 ```text
 ~/thingino-backups/
@@ -132,7 +132,7 @@ Backups are stored privately under `~/thingino-backups/`, organized by confirmed
         └── status.txt
 ```
 
-Backup-only archives do not include the installation firmware files. Interrupted runs may leave `.pending-*` directories. The release is pinned to `firmware-2026-11-05` in v4.8, not automatically updated to the newest release.
+Recovery-only archives do not include the installation firmware files. Interrupted runs may leave `.pending-*` directories. The release is pinned to `firmware-2026-11-05` in v4.11, not automatically updated to the newest release.
 
 | File | Contents |
 | --- | --- |
@@ -140,7 +140,7 @@ Backup-only archives do not include the installation firmware files. Interrupted
 | `stock.sha256` | Backup SHA-256 checksum |
 | `upg.bin` | Thingino image selected for this installation |
 | `firmware.sha256` | Thingino image checksum |
-| `device.json` | Hardware revision, confirmed MAC, firmware URL and backup metadata |
+| `device.json` | Hardware revision, detected or entered MAC, firmware URL and backup metadata |
 | `uart.log` | Raw serial session output |
 | `status.txt` | Backup or flashing status |
 
@@ -167,7 +167,7 @@ If a **Backup + flash** run has a verified archive and fails before camera flash
 
 Replace the example path with the actual run directory. The archive must still be in the verified-backup state and contain the matching firmware image and metadata. The installer checks the archived backup, prompts you to remove and reinsert a disposable SD card, and prepares it again. The SD card does **not** need to contain the raw backup in resume mode.
 
-When prompted, type the complete confirmation including the detected device path, for example `FORMAT /dev/sdb` (only if `/dev/sdb` is your SD card). Typing just `FORMAT` in resume mode cancels the operation.
+When prompted, type the complete confirmation including the detected device path, for example `FORMAT /dev/sdb` (only if `/dev/sdb` is your SD card). Typing just `FORMAT` in resume mode repeats the prompt. Incorrect confirmation inputs are retried; type `CANCEL` or press Ctrl+C to abort.
 
 Before flashing, the installer compares the camera's current flash CRC32 against the archived original. Resume is not a recovery mechanism for a partially erased or flashed camera.
 
@@ -195,7 +195,7 @@ This is backup-only recovery and requires a pending archive with a UART log conf
 
 ### Testing status
 
-Development has included iterative testing with a physical C100 v5.6 and corrections based on actual U-Boot and Linux SD card errors. Full end-to-end success across all listed hardware revisions has not been established. Automatic MAC detection is heuristic and must be confirmed against the camera label. Checksums and read-back checks reduce risk but do not guarantee successful booting or hardware compatibility.
+Development has included iterative testing with a physical C100 v5.6 and corrections based on actual U-Boot and Linux SD card errors. Full end-to-end success across all listed hardware revisions has not been established. Automatic MAC detection is heuristic; a unique candidate is accepted without a prompt, but should be checked against the camera label. Checksums and read-back checks reduce risk but do not guarantee successful booting or hardware compatibility.
 
 Test one camera of each revision before processing a large batch.
 
