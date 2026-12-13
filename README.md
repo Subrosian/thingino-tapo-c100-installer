@@ -99,7 +99,7 @@ To specify a different serial port or enable verbose UART output:
 
 1. Select the camera's hardware revision. Normal runs always back up and flash.
 2. Connect UART, insert a disposable microSD card into the powered-off camera and follow the power-on prompt. Type `BACKUP` when requested; the card's contents will be destroyed.
-3. The installer interrupts U-Boot, reads the factory flash, calculates its CRC32 and writes the backup to the SD card.
+3. The installer interrupts U-Boot, reads the factory flash, calculates its CRC32, erases the 8 MiB raw backup region on the SD card, checks the erase response and writes the backup to that region. This is not a full-card erase.
 4. Power off the camera and move the SD card to the computer. The installer automatically detects and verifies the backup.
 5. A unique MAC candidate is selected automatically; if none or multiple are found, select or enter the label MAC. The archive is saved before the card is reformatted.
 6. In normal installation mode, authorize formatting by typing `FORMAT` when prompted. The installer creates an MBR/FAT32 installation card and verifies the copied Thingino image.
@@ -132,7 +132,7 @@ Backups are stored privately under `~/thingino-backups/`, organized by detected 
         └── status.txt
 ```
 
-Recovery-only archives do not include the installation firmware files. Interrupted runs may leave `.pending-*` directories. The release is pinned to `firmware-2026-11-05` in v4.11, not automatically updated to the newest release.
+Recovery-only archives do not include the installation firmware files. Interrupted runs may leave `.pending-*` directories. The release is pinned to `firmware-2026-11-05` in v4.12, not automatically updated to the newest release.
 
 | File | Contents |
 | --- | --- |
