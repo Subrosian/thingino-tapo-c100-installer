@@ -326,9 +326,11 @@ def one(port,resume=None):
 				u.boot(); u.cmd('printenv',check=False); require(not ('t23' in u.prompt.decode().lower() and not variant.startswith('t23')), 'T23 bootloader does not match selected revision'); u.probe()
 				u.cmd('mw.b 0x80600000 0xff 0x800000'); u.readflash('0x80600000'); stock_crc=u.crc('0x80600000')
 				u.cmd('mmc dev 0')
-				# SD block writes overwrite existing sectors; explicit MMC erase is unnecessary.
+				# Erase only the raw backup region on the explicitly authorized disposable SD.
+				info('Erasing 8 MiB backup region on SD (up to 3 minutes).')
+				u.cmd('mmc erase 0x10 0x4000',r'16384\s+blocks\s+erase(?:d)?:\s*OK',180)
 				# Host-side full-length CRC verification remains mandatory before formatting/flashing.
-				info('Writing 8 MiB stock backup directly to SD (no MMC erase; up to 5 minutes).')
+				info('Writing 8 MiB stock backup to erased SD region (up to 5 minutes).')
 				u.cmd('mmc write 0x80600000 0x10 0x4000',r'16384\s+blocks\s+writ(?:e|ten):\s*OK',300)
 			finally: u.close()
 	stage(3)
@@ -393,7 +395,7 @@ def finish(port,work,mac,stock,stock_crc,data,d,resuming=False):
 	print('Connect to Thingino Wi-Fi and open http://172.16.0.1. Restore label MAC '+mac+' in Settings > Network if desired.')
 	if yesno('Did Thingino boot successfully? [y/N]'): status.write_text('flash verified; first boot user confirmed\n')
 
-p=argparse.ArgumentParser(description='Automated Tapo C100 UART/SD installer v4.11'); p.add_argument('--port',default='/dev/ttyUSB0'); p.add_argument('--verbose',action='store_true',help='Show raw UART responses'); p.add_argument('--recover-backup',metavar='PENDING_DIR',help='Recover an already-written backup without UART or flashing'); p.add_argument('--resume-flash',metavar='RUN_DIR',help='Resume a verified archive using a freshly inserted disposable installation SD'); args=p.parse_args(); VERBOSE=args.verbose
+p=argparse.ArgumentParser(description='Automated Tapo C100 UART/SD installer v4.12'); p.add_argument('--port',default='/dev/ttyUSB0'); p.add_argument('--verbose',action='store_true',help='Show raw UART responses'); p.add_argument('--recover-backup',metavar='PENDING_DIR',help='Recover an already-written backup without UART or flashing'); p.add_argument('--resume-flash',metavar='RUN_DIR',help='Resume a verified archive using a freshly inserted disposable installation SD'); args=p.parse_args(); VERBOSE=args.verbose
 try:
 	private(ROOT)
 	if args.recover_backup:
