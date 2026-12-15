@@ -41,6 +41,31 @@ BAD=re.compile(r'(?im)unknown command|not supported|\bfailed\b|\berror\b|\btimeo
 
 COLOR=sys.stdout.isatty() and not os.environ.get('NO_COLOR') and os.environ.get('TERM')!='dumb'
 VERBOSE=False
+FLASH_MODELS=('XM25QH64C','EN25QX64A','EN25QH64')
+FLASH_CAPACITY=r'(?:\b8\s*Mi?B\b|\b8192\s*Ki?B\b|\b8388608\s*bytes\b)'
+FLASH_EXPECT=r'(?:'+FLASH_CAPACITY+r'|SF:\s*Detected\s+(?:'+'|'.join(FLASH_MODELS)+r')\b)'
+DIAG={}
+def capture_storage(out,source):
+	# Keep only storage-related lines; never include the environment or MAC.
+	lines=[line.strip() for line in out.replace('\r','').splitlines() if re.search(r'SF:|manufacturer|SPI flash|JEDEC',line,re.I)]
+	DIAG['storage_lines']=lines[-12:]
+	DIAG['source']=source
+	model=re.search(r'SF:\s*Detected\s+([\w.-]+)',out,re.I)
+	manufacturer=re.search(r'\bmanufacturer\s*[:=]?\s*((?:0x)?[0-9a-f]+)\b',out,re.I)
+	DIAG['chip']=model.group(1) if model else 'Not identified'
+	DIAG['manufacturer']=manufacturer.group(1) if manufacturer else 'Not reported'
+	if re.search(FLASH_CAPACITY,out,re.I): DIAG['capacity']='8 MiB (reported by U-Boot)'
+	elif model and model.group(1).upper() in FLASH_MODELS: DIAG['capacity']='8 MiB (recognized model)'
+	else: DIAG['capacity']='Unknown / not verified'
+
+def storage_summary(result):
+	if not DIAG: return
+	print('\n--- Camera storage diagnostics ---',flush=True)
+	for label,key in (('Hardware revision','revision'),('Bootloader','bootloader'),('SPI flash chip','chip'),('Manufacturer ID','manufacturer'),('Flash capacity','capacity'),('Probe compatibility','probe'),('Identification source','source'),('UART log','log')):
+		print(label+': '+str(DIAG.get(key,'Not available')),flush=True)
+	for line in DIAG.get('storage_lines',[]): print('  '+line,flush=True)
+	print('Run result: '+result+'\n----------------------------------',flush=True)
+	DIAG.clear()
 STAGES=('Camera & firmware','Read stock firmware','Detect SD & verify backup','Identify & archive','Prepare installation SD','Flash & verify','First boot')
 def paint(s,code): return '\033['+code+'m'+s+'\033[0m' if COLOR else s
 def stage(n):
@@ -117,6 +142,7 @@ class UART:
 			self.log.write(b); self.log.flush()
 		return b
 	def boot(self):
+		for key in ('bootloader','chip','manufacturer','capacity','source','storage_lines','probe'): DIAG.pop(key,None)
 		print('Apply camera power now; waiting for autoboot (60 seconds).',flush=True)
 		end=time.monotonic()+60; buf=b''; sent=0; armed=False
 		while time.monotonic()<end:
@@ -126,7 +152,7 @@ class UART:
 				self.send(b'slp'); sent+=1; time.sleep(.08)
 			m=PROMPT.search(buf)
 			if m and armed:
-				self.prompt=m.group().strip(); break
+				self.prompt=m.group().strip(); self.boot_text=buf.decode('ascii','replace'); DIAG['bootloader']=self.prompt.decode('ascii','replace'); capture_storage(self.boot_text,'U-Boot startup'); break
 		else: raise RuntimeError('No U-Boot prompt detected; inspect UART log and retry from power off')
 		# Clear partial input and prove this is U-Boot, not a Linux shell.
 		self.send(b'\x03\r'); time.sleep(.25)
@@ -142,16 +168,36 @@ class UART:
 				out=buf.decode('ascii','replace').replace('\r','')
 				# Require the command echo so a stale prompt cannot count as success.
 				if command not in out: continue
+				if command=='sf probe 0': capture_storage(out,'sf probe 0')
 				if VERBOSE: print(out.strip(),flush=True)
-				if check: require(not BAD.search(out),'U-Boot reported an error: '+command)
-				if expect: require(re.search(expect,out,re.I|re.M),'Unexpected response: '+command)
+				if (check and BAD.search(out)) or (expect and not re.search(expect,out,re.I|re.M)):
+					if not VERBOSE: print('UART response:\n'+out.strip(),flush=True)
+					raise RuntimeError(('U-Boot reported an error: ' if check and BAD.search(out) else 'Unexpected response: ')+command)
 				ok('Command completed'); return out
+		if command=='sf probe 0' and buf: capture_storage(buf.decode('ascii','replace'),'sf probe 0 (incomplete)')
 		if buf:
 			print('Last UART response (up to 2048 bytes): '+repr(buf[-2048:].decode('ascii','replace')),flush=True)
 		else: info('No UART response received before timeout.')
 		raise RuntimeError('Timed out waiting for command completion: '+command)
+	def profile(self,variant):
+		family='t31' if variant.startswith('t31') else 't23'
+		require(self.prompt.lower()==('isvp_'+family+'#').encode(),'Bootloader does not match selected firmware profile: '+repr(self.prompt))
+		if family=='t31':
+			# The observed T31 U-Boot reserves its heap above 0x81f90000.
+			# Require the reported RAM and reservation layout before using lower buffers.
+			require(re.search(r'DRAM:\s+64\s+MiB',self.boot_text,re.I),'T31 RAM size not confirmed; inspect UART log')
+			bounds=re.findall(r'(?:Reserving[^\r\n]*?\bat:|Stack Pointer at:)\s*(?:0x)?([0-9a-f]{8})\b',self.boot_text,re.I)
+			require(re.search(r'Reserving[^\r\n]*malloc\(\)',self.boot_text,re.I) and re.search(r'Stack Pointer at:',self.boot_text,re.I) and len(bounds)>=2 and min(int(x,16) for x in bounds)>=0x81900000,'T31 reserved RAM layout not confirmed safe; inspect UART log')
+			return '0x81000000'
+		return '0x82000000'
 	def probe(self):
-		self.cmd('sf probe 0',r'(?:\b8\s*Mi?B\b|\b8192\s*Ki?B\b|\b8388608\s*bytes\b|SF:\s*Detected\s+(?:XM25QH64C|EN25QX64A)\b)')
+		DIAG['probe']='Not completed'
+		try:
+			self.cmd('sf probe 0',FLASH_EXPECT)
+		except Exception:
+			DIAG['probe']='Rejected / failed'; raise
+		DIAG['probe']='Accepted'
+		info('SPI flash: '+DIAG.get('chip','Not identified')+'; '+DIAG.get('capacity','Unknown'))
 	def readflash(self,addr):
 		self.cmd('sf read '+addr+' 0 0x800000',r'8388608\s+bytes.*Read:\s*OK',120)
 	def crc(self,addr):
@@ -212,7 +258,7 @@ def device_mac(log,stock):
 	for data in (log,stock):
 		for m in re.findall(pattern,data):
 			v=re.sub(rb'[:-]',b'',m).decode().upper()
-			if v not in ('000000000000','FFFFFFFFFFFF','000023344568') and not int(v[:2],16)&1: found.add(v)
+			if v not in ('000000000000','FFFFFFFFFFFF','000023344568','00D0D0009527') and not int(v[:2],16)&1: found.add(v)
 	found=sorted(found)
 	if len(found)==1:
 		ok('Automatically detected MAC: '+found[0])
@@ -223,7 +269,7 @@ def device_mac(log,stock):
 		x=ask('Enter candidate NUMBER only if it matches the bottom label, or enter the label MAC:')
 		if x.isdigit() and 1<=int(x)<=min(30,len(found)): x=found[int(x)-1]
 		x=re.sub(r'[:-]','',x).upper()
-		if re.fullmatch(r'[0-9A-F]{12}',x) and x not in ('000000000000','FFFFFFFFFFFF','000023344568') and not int(x[:2],16)&1: return x,found
+		if re.fullmatch(r'[0-9A-F]{12}',x) and x not in ('000000000000','FFFFFFFFFFFF','000023344568','00D0D0009527') and not int(x[:2],16)&1: return x,found
 		print('Invalid MAC address.')
 
 def disk_token(d):
@@ -312,8 +358,9 @@ def one(port,resume=None):
 			if rev in ('4.20','4.26','4.60','4.80'): variant='t31l_sc2336_rtl8188ftv'; break
 			if rev in ('5.0','5.4','5.6'): variant='t23n_sc2336p_wq9001'; break
 			info('Unsupported/unknown revision. Enter a listed revision or CANCEL.')
+		DIAG['revision']=rev
 		data,url=firmware('thingino-tplink_tapo_c100_'+variant+'.bin')
-		work=pathlib.Path(tempfile.mkdtemp(prefix='.pending-',dir=ROOT)); print('Run archive: '+str(work))
+		work=pathlib.Path(tempfile.mkdtemp(prefix='.pending-',dir=ROOT)); print('Run archive: '+str(work)); DIAG['log']=str(work/'uart.log')
 		status=work/'status.txt'; status.write_text('backup pending\n')
 		meta={'hardware':rev,'variant':variant,'port':port,'firmware_url':url,'started_utc':datetime.datetime.now(datetime.timezone.utc).isoformat()}
 		(work/'device.json').write_text(json.dumps(meta,indent=2)+'\n')
@@ -323,7 +370,7 @@ def one(port,resume=None):
 		with (work/'uart.log').open('ab') as log:
 			u=UART(port,log)
 			try:
-				u.boot(); u.cmd('printenv',check=False); require(not ('t23' in u.prompt.decode().lower() and not variant.startswith('t23')), 'T23 bootloader does not match selected revision'); u.probe()
+				u.boot(); u.cmd('printenv',check=False); u.profile(variant); u.probe()
 				u.cmd('mw.b 0x80600000 0xff 0x800000'); u.readflash('0x80600000'); stock_crc=u.crc('0x80600000')
 				u.cmd('mmc dev 0')
 				# Erase only the raw backup region on the explicitly authorized disposable SD.
@@ -347,6 +394,7 @@ def one(port,resume=None):
 	parent=ROOT/mac; private(parent)
 	final=parent/(datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+work.name.split('-')[-1])
 	require(not final.exists(),'Archive collision'); work.rename(final); work=final; status=work/'status.txt'; print('Verified archive: '+str(work))
+	DIAG['log']=str(work/'uart.log')
 	if resume is not None: return
 	(work/'upg.bin').write_bytes(data); (work/'firmware.sha256').write_text(sha(data)+'  upg.bin\n')
 	finish(port,work,mac,stock,stock_crc,data,d)
@@ -357,6 +405,7 @@ def resume_flash(port,archive):
 	require((work/'status.txt').read_text().strip()=='backup verified against camera CRC32','Archive is not in verified backup state')
 	meta=json.loads((work/'device.json').read_text()); mac=meta['factory_mac']; stock=(work/'stock.bin').read_bytes(); stock_crc=meta['stock_crc32']
 	require(mac==work.parent.name and len(stock)==N and crc(stock)==stock_crc and sha(stock)==meta['stock_sha256'],'Archived backup mismatch')
+	DIAG.update(revision=meta['hardware'],log=str(work/'uart.log'))
 	variant=meta['variant']; require(variant in ('t23n_sc2336p_wq9001','t31l_sc2336_rtl8188ftv'),'Unknown firmware profile')
 	data,url=firmware('thingino-tplink_tapo_c100_'+variant+'.bin')
 	require((work/'upg.bin').read_bytes()==data,'Firmware differs from archived image')
@@ -375,17 +424,17 @@ def finish(port,work,mac,stock,stock_crc,data,d,resuming=False):
 	with (work/'uart.log').open('ab') as log:
 		u=UART(port,log)
 		try:
-			u.boot(); u.probe(); u.readflash('0x80600000'); require(u.crc('0x80600000')==stock_crc,'Camera flash differs from backed-up device; stopping')
-			u.cmd('mmc rescan'); u.cmd('fatls mmc 0:1',r'upg\.bin'); u.cmd('fatload mmc 0:1 0x82000000 upg.bin',r'8388608\s+bytes\s+read',120)
-			require(u.crc('0x82000000')==crc(data),'Camera RAM image CRC mismatch')
+			u.boot(); image_addr=u.profile(json.loads((work/'device.json').read_text())['variant']); info('Firmware RAM buffer: '+image_addr); u.probe(); u.readflash('0x80600000'); require(u.crc('0x80600000')==stock_crc,'Camera flash differs from backed-up device; stopping')
+			u.cmd('mmc rescan'); u.cmd('fatls mmc 0:1',r'upg\.bin'); u.cmd('fatload mmc 0:1 '+image_addr+' upg.bin',r'8388608\s+bytes\s+read',120)
+			require(u.crc(image_addr)==crc(data),'Camera RAM image CRC mismatch')
 			# Test readback buffer before erasing, and confirm CRC did not change.
-			u.cmd('mw.b 0x80600000 0xff 0x800000'); require(u.crc('0x82000000')==crc(data),'RAM buffers overlap or image changed')
+			u.cmd('mw.b 0x80600000 0xff 0x800000'); require(u.crc(image_addr)==crc(data),'RAM buffers overlap or image changed')
 			confirm('Ready to erase camera '+mac+'. Type FLASH:','FLASH')
 			status.write_text('FLASH IN PROGRESS - DO NOT POWER OFF\n')
 			u.cmd('sf erase 0 0x800000',r'(?:8388608\s+bytes.*Erased:\s*OK|SF:.*erase.*OK)',240)
-			u.cmd('sf write 0x82000000 0 0x800000',r'8388608\s+bytes.*Written:\s*OK',240)
+			u.cmd('sf write '+image_addr+' 0 0x800000',r'8388608\s+bytes.*Written:\s*OK',240)
 			u.readflash('0x80600000'); require(u.crc('0x80600000')==crc(data),'Flash CRC mismatch')
-			u.cmd('cmp.b 0x80600000 0x82000000 0x800000',r'Total of 8388608 byte\(s\) were the same',180)
+			u.cmd('cmp.b 0x80600000 '+image_addr+' 0x800000',r'Total of 8388608 byte\(s\) were the same',180)
 			status.write_text('flash verified; first boot not yet confirmed\n'); u.send(b'reset\r')
 			print('Flash verified. Capturing first boot for 45 seconds.',flush=True)
 			end=time.monotonic()+45
@@ -395,7 +444,7 @@ def finish(port,work,mac,stock,stock_crc,data,d,resuming=False):
 	print('Connect to Thingino Wi-Fi and open http://172.16.0.1. Restore label MAC '+mac+' in Settings > Network if desired.')
 	if yesno('Did Thingino boot successfully? [y/N]'): status.write_text('flash verified; first boot user confirmed\n')
 
-p=argparse.ArgumentParser(description='Automated Tapo C100 UART/SD installer v4.12'); p.add_argument('--port',default='/dev/ttyUSB0'); p.add_argument('--verbose',action='store_true',help='Show raw UART responses'); p.add_argument('--recover-backup',metavar='PENDING_DIR',help='Recover an already-written backup without UART or flashing'); p.add_argument('--resume-flash',metavar='RUN_DIR',help='Resume a verified archive using a freshly inserted disposable installation SD'); args=p.parse_args(); VERBOSE=args.verbose
+p=argparse.ArgumentParser(description='Automated Tapo C100 UART/SD installer v4.14'); p.add_argument('--port',default='/dev/ttyUSB0'); p.add_argument('--verbose',action='store_true',help='Show raw UART responses'); p.add_argument('--recover-backup',metavar='PENDING_DIR',help='Recover an already-written backup without UART or flashing'); p.add_argument('--resume-flash',metavar='RUN_DIR',help='Resume a verified archive using a freshly inserted disposable installation SD'); args=p.parse_args(); VERBOSE=args.verbose
 try:
 	private(ROOT)
 	if args.recover_backup:
@@ -404,11 +453,13 @@ try:
 	require(os.access(args.port,os.R_OK|os.W_OK),'Serial permission denied; add user to dialout and log out/in')
 	subprocess.check_call(['sudo','-v'])
 	if args.resume_flash:
-		resume_flash(args.port,args.resume_flash); sys.exit(0)
+		resume_flash(args.port,args.resume_flash); storage_summary('Flash verified; see first-boot confirmation above'); sys.exit(0)
 	while True:
 		one(args.port)
+		storage_summary('Flash verified; see first-boot confirmation above')
 		if not yesno('Process another camera? [y/N]'): break
 except (Exception,KeyboardInterrupt) as e:
 	print('\nSTOPPED: '+str(e)+'\nIf flash erase started, KEEP CAMERA POWERED and do not reset. Inspect status.txt and uart.log.',file=sys.stderr)
+	storage_summary('Stopped: '+(str(e) or type(e).__name__))
 	sys.exit(1)
 PY
