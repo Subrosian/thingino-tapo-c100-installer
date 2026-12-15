@@ -33,8 +33,9 @@ import argparse, csv, datetime, hashlib, json, os, pathlib, re, shutil, subproce
 import serial
 N=8388608
 ROOT=pathlib.Path.home()/'thingino-backups'
-TAG='firmware-2026-11-05'
-BASE='https://github.com/themactep/thingino-firmware/releases/download/'+TAG+'/'
+STABLE_TAG='firmware-2026-11-05'
+ALTERNATIVE_TAG='firmware-2026-09-10'
+BASE='https://github.com/themactep/thingino-firmware/releases/download/'
 TTY=os.fdopen(3,'r')
 PROMPT=re.compile(rb'(?m)^(?:[\w .:/()-]{0,55})[>#] ?\s*\Z')
 BAD=re.compile(r'(?im)unknown command|not supported|\bfailed\b|\berror\b|\btimeout\b|\busage:|\bnot found\b')
@@ -106,10 +107,37 @@ def private(p):
 	require(p.is_dir() and not p.is_symlink() and p.stat().st_uid==os.getuid(), 'Unsafe archive directory: '+str(p))
 	p.chmod(0o700)
 
-def firmware(name):
-	cache=ROOT/'.firmware-cache'/TAG
+def select_release(rev):
+	if not rev.startswith('4.'):
+		info('Firmware release: '+STABLE_TAG+' (normal stable profile)')
+		return STABLE_TAG
+	info('Select firmware release:')
+	info('1) November 5, 2026 — normal stable (256 KiB data on tested T31 image; overlay failed on v4.60)')
+	info('2) September 10, 2026 — recommended alternative (448 KiB data; runtime not yet verified)')
+	info('Why the alternative? The November T31 image leaves only four 64 KiB erase blocks (256 KiB).')
+	info('On a tested v4.60, JFFS2 refused to mount, leaving the root filesystem read-only and preventing persistent settings.')
+	info('September allocates seven blocks (448 KiB), above the five-block mount minimum.')
+	info('Recommended for v4.60; precautionary default for other supported 4.X revisions using the same image.')
+	info('September runtime and settings persistence have not yet been verified on hardware.')
+	while True:
+		choice=ask('Firmware release [1/2, default 2]:')
+		if choice=='1':
+			info('Warning: November T31 image has insufficient JFFS2 space on tested v4.60.')
+			return STABLE_TAG
+		if choice in ('','2'): return ALTERNATIVE_TAG
+		info('Enter 1 or 2, or CANCEL to abort.')
+
+def archived_release(meta,name):
+	allowed=(STABLE_TAG,ALTERNATIVE_TAG) if meta['variant']=='t31l_sc2336_rtl8188ftv' else (STABLE_TAG,)
+	matches=[tag for tag in allowed if meta['firmware_url']==BASE+tag+'/'+name]
+	require(len(matches)==1,'Unknown or mismatched archived firmware URL')
+	return matches[0]
+
+def firmware(name,tag):
+	require(tag in (STABLE_TAG,ALTERNATIVE_TAG),'Unknown firmware release')
+	cache=ROOT/'.firmware-cache'/tag
 	private(cache)
-	url=BASE+name
+	url=BASE+tag+'/'+name
 	def fetch(u, limit):
 		with urllib.request.urlopen(urllib.request.Request(u,headers={'User-Agent':'C100-batch-installer'}),timeout=60) as r:
 			data=r.read(limit+1)
@@ -144,16 +172,24 @@ class UART:
 	def boot(self):
 		for key in ('bootloader','chip','manufacturer','capacity','source','storage_lines','probe'): DIAG.pop(key,None)
 		print('Apply camera power now; waiting for autoboot (60 seconds).',flush=True)
-		end=time.monotonic()+60; buf=b''; sent=0; armed=False
+		end=time.monotonic()+60; buf=b''; sent=0; interrupt=None; received=0
 		while time.monotonic()<end:
-			buf+=self.get(); buf=buf[-32768:]
-			if b'Autobooting' in buf: armed=True
-			if armed and sent<6 and not PROMPT.search(buf):
-				self.send(b'slp'); sent+=1; time.sleep(.08)
+			chunk=self.get(); received+=len(chunk); buf=(buf+chunk)[-32768:]
+			if interrupt is None:
+				if b'Press Ctrl-C now to interrupt boot' in buf:
+					interrupt=b'\x03'; info('Thingino autoboot detected; sending Ctrl-C.')
+				elif b'Autobooting' in buf:
+					interrupt=b'slp'; info('Stock autoboot detected; sending slp.')
 			m=PROMPT.search(buf)
-			if m and armed:
+			if m and interrupt and re.fullmatch(rb'isvp_t(?:23|31)#',m.group().strip()):
 				self.prompt=m.group().strip(); self.boot_text=buf.decode('ascii','replace'); DIAG['bootloader']=self.prompt.decode('ascii','replace'); capture_storage(self.boot_text,'U-Boot startup'); break
-		else: raise RuntimeError('No U-Boot prompt detected; inspect UART log and retry from power off')
+			if b'Starting kernel' in buf:
+				raise RuntimeError('Linux boot started before U-Boot could be interrupted; power off and retry')
+			if interrupt and sent<6:
+				self.send(interrupt); sent+=1; time.sleep(.08)
+		else:
+			if received: print('Last UART startup response: '+repr(buf[-2048:].decode('ascii','replace')),flush=True)
+			raise RuntimeError(f'No U-Boot prompt detected ({received} UART bytes received); inspect UART log and retry from power off')
 		# Clear partial input and prove this is U-Boot, not a Linux shell.
 		self.send(b'\x03\r'); time.sleep(.25)
 		while self.s.in_waiting: self.get()
@@ -281,7 +317,7 @@ def descendants(r):
 	yield r
 	for child in r.get('children',[]): yield from descendants(child)
 
-def prepare_card(d,data,work,stock,resuming=False):
+def prepare_card(d,data,work,stock,resuming=False,skipbackup=False):
 	path=d['path']; token=disk_token(d)
 	require(eligible(d) and not re.fullmatch(r'/dev/mmcblk[0-9]+boot[0-9]+',path),'Not eligible removable media')
 	def current():
@@ -299,17 +335,20 @@ def prepare_card(d,data,work,stock,resuming=False):
 			if any(node.get('mountpoints') or []): subprocess.check_call(['sudo','umount',node['path']])
 		for node in descendants(current()): require(not any(node.get('mountpoints') or []),'Card still mounted')
 	# Verify the archived bytes again, and require the exact same bytes on the card.
-	require((work/'stock.bin').read_bytes()==stock and (work/'stock.sha256').read_text().split()[0]==sha(stock),'Archived backup verification failed')
+	if not skipbackup:
+		require((work/'stock.bin').read_bytes()==stock and (work/'stock.sha256').read_text().split()[0]==sha(stock),'Archived backup verification failed')
 	current()
-	if not resuming:
+	if skipbackup:
+		info('No backup mode: selected installation SD '+path+'; ALL SD contents will be erased.')
+	elif not resuming:
 		require(read_backup(d)==stock,'SD no longer contains the verified backup')
 		info('Reusing verified backup SD '+path+'; all SD contents will be erased.')
 	else:
 		info('Resume: archived backup verified; selected installation SD '+path+'; ALL SD contents will be erased.')
-	confirmation='FORMAT '+path if resuming else 'FORMAT'
+	confirmation='FORMAT '+path if resuming or skipbackup else 'FORMAT'
 	confirm('Type '+confirmation+' to format the selected card as MBR/FAT32:',confirmation)
 	subprocess.check_call(['sudo','-v']); unmount(); current()
-	if not resuming: require(read_backup(d)==stock,'SD contents changed before formatting')
+	if not resuming and not skipbackup: require(read_backup(d)==stock,'SD contents changed before formatting')
 	os.sync()  # Flush the archived backup before destroying the SD copy.
 	current()
 	# Normal mode requires backup-matched media; resume requires newly inserted media and exact path confirmation.
@@ -339,7 +378,7 @@ def prepare_card(d,data,work,stock,resuming=False):
 		finally: subprocess.check_call(['sudo','umount',mount])
 	ok('MBR/FAT32 card prepared; firmware SHA-256 verified after remount')
 
-def one(port,resume=None):
+def one(port,resume=None,skipbackup=False):
 	if resume is not None:
 		work=pathlib.Path(resume).expanduser().resolve()
 		require(work.parent==ROOT.resolve() and work.name.startswith('.pending-'), 'Select a pending archive inside ~/thingino-backups')
@@ -359,11 +398,34 @@ def one(port,resume=None):
 			if rev in ('5.0','5.4','5.6'): variant='t23n_sc2336p_wq9001'; break
 			info('Unsupported/unknown revision. Enter a listed revision or CANCEL.')
 		DIAG['revision']=rev
-		data,url=firmware('thingino-tplink_tapo_c100_'+variant+'.bin')
-		work=pathlib.Path(tempfile.mkdtemp(prefix='.pending-',dir=ROOT)); print('Run archive: '+str(work)); DIAG['log']=str(work/'uart.log')
-		status=work/'status.txt'; status.write_text('backup pending\n')
+		tag=select_release(rev)
+		info('Selected firmware: '+tag)
+		data,url=firmware('thingino-tplink_tapo_c100_'+variant+'.bin',tag)
+		work=pathlib.Path(tempfile.mkdtemp(prefix='no-backup-' if skipbackup else '.pending-',dir=ROOT)); print('Run archive: '+str(work)); DIAG['log']=str(work/'uart.log')
+		status=work/'status.txt'; status.write_text('backup skipped; preflight pending\n' if skipbackup else 'backup pending\n')
 		meta={'hardware':rev,'variant':variant,'port':port,'firmware_url':url,'started_utc':datetime.datetime.now(datetime.timezone.utc).isoformat()}
 		(work/'device.json').write_text(json.dumps(meta,indent=2)+'\n')
+		if skipbackup:
+			meta['backup_skipped']=True
+			(work/'device.json').write_text(json.dumps(meta,indent=2)+'\n')
+			info('WARNING: No factory backup will be created. Existing backups are not modified.')
+			confirm('Without a verified backup, restoring this camera may be impossible. Type SKIPBACKUP:','SKIPBACKUP')
+			info('Camera preflight (backup stages 2–4 skipped).')
+			ask('Camera OFF, connect 3.3V UART (no VCC). No SD needed in camera. Press Enter when ready.')
+			with (work/'uart.log').open('ab') as log:
+				u=UART(port,log)
+				try:
+					u.boot(); u.profile(variant); u.probe()
+					u.readflash('0x80600000'); original_crc=u.crc('0x80600000')
+				finally: u.close()
+			meta['preflight_crc32']=original_crc
+			(work/'device.json').write_text(json.dumps(meta,indent=2)+'\n')
+			(work/'upg.bin').write_bytes(data); (work/'firmware.sha256').write_text(sha(data)+'  upg.bin\n')
+			status.write_text('backup skipped; preflight verified\n')
+			ask('Power OFF camera and remove installation SD from Linux reader if present. Press Enter.')
+			d=insert_card('Insert disposable installation SD into Linux reader.')
+			finish(port,work,None,None,original_crc,data,d,skipbackup=True)
+			return
 		stage(2)
 		ask('Camera OFF, connect 3.3V UART (no VCC), insert disposable BACKUP SD. Press Enter when ready.')
 		confirm('Backup SD contents will be destroyed. Type BACKUP:','BACKUP')
@@ -407,7 +469,10 @@ def resume_flash(port,archive):
 	require(mac==work.parent.name and len(stock)==N and crc(stock)==stock_crc and sha(stock)==meta['stock_sha256'],'Archived backup mismatch')
 	DIAG.update(revision=meta['hardware'],log=str(work/'uart.log'))
 	variant=meta['variant']; require(variant in ('t23n_sc2336p_wq9001','t31l_sc2336_rtl8188ftv'),'Unknown firmware profile')
-	data,url=firmware('thingino-tplink_tapo_c100_'+variant+'.bin')
+	name='thingino-tplink_tapo_c100_'+variant+'.bin'
+	tag=archived_release(meta,name)
+	info('Resuming archived firmware release: '+tag)
+	data,url=firmware(name,tag)
 	require((work/'upg.bin').read_bytes()==data,'Firmware differs from archived image')
 	require((work/'stock.sha256').read_text().split()[0]==sha(stock),'Archived checksum file mismatch')
 	stage(3); ok('Archived backup verified: '+stock_crc); info('Raw backup on SD is not required in resume mode.')
@@ -415,21 +480,21 @@ def resume_flash(port,archive):
 	d=insert_card('Insert disposable installation SD into Linux reader.')
 	finish(port,work,mac,stock,stock_crc,data,d,resuming=True)
 
-def finish(port,work,mac,stock,stock_crc,data,d,resuming=False):
+def finish(port,work,mac,stock,stock_crc,data,d,resuming=False,skipbackup=False):
 	status=work/'status.txt'
 	stage(5)
-	prepare_card(d,data,work,stock,resuming=resuming)
+	prepare_card(d,data,work,stock,resuming=resuming,skipbackup=skipbackup)
 	stage(6)
 	ask('Move installation SD to SAME camera, keep camera OFF, press Enter.')
 	with (work/'uart.log').open('ab') as log:
 		u=UART(port,log)
 		try:
-			u.boot(); image_addr=u.profile(json.loads((work/'device.json').read_text())['variant']); info('Firmware RAM buffer: '+image_addr); u.probe(); u.readflash('0x80600000'); require(u.crc('0x80600000')==stock_crc,'Camera flash differs from backed-up device; stopping')
+			u.boot(); image_addr=u.profile(json.loads((work/'device.json').read_text())['variant']); info('Firmware RAM buffer: '+image_addr); u.probe(); u.readflash('0x80600000'); require(u.crc('0x80600000')==stock_crc,'Camera flash differs from preflight device; stopping' if skipbackup else 'Camera flash differs from backed-up device; stopping')
 			u.cmd('mmc rescan'); u.cmd('fatls mmc 0:1',r'upg\.bin'); u.cmd('fatload mmc 0:1 '+image_addr+' upg.bin',r'8388608\s+bytes\s+read',120)
 			require(u.crc(image_addr)==crc(data),'Camera RAM image CRC mismatch')
 			# Test readback buffer before erasing, and confirm CRC did not change.
 			u.cmd('mw.b 0x80600000 0xff 0x800000'); require(u.crc(image_addr)==crc(data),'RAM buffers overlap or image changed')
-			confirm('Ready to erase camera '+mac+'. Type FLASH:','FLASH')
+			confirm('Ready to erase camera WITHOUT A BACKUP. Type FLASH:' if skipbackup else 'Ready to erase camera '+mac+'. Type FLASH:','FLASH')
 			status.write_text('FLASH IN PROGRESS - DO NOT POWER OFF\n')
 			u.cmd('sf erase 0 0x800000',r'(?:8388608\s+bytes.*Erased:\s*OK|SF:.*erase.*OK)',240)
 			u.cmd('sf write '+image_addr+' 0 0x800000',r'8388608\s+bytes.*Written:\s*OK',240)
@@ -441,10 +506,10 @@ def finish(port,work,mac,stock,stock_crc,data,d,resuming=False):
 			while time.monotonic()<end: u.get()
 		finally: u.close()
 	stage(7)
-	print('Connect to Thingino Wi-Fi and open http://172.16.0.1. Restore label MAC '+mac+' in Settings > Network if desired.')
+	print('Connect to Thingino Wi-Fi and open http://172.16.0.1. '+('Use the physical label MAC in Settings > Network if desired; no MAC was archived.' if skipbackup else 'Restore label MAC '+mac+' in Settings > Network if desired.'))
 	if yesno('Did Thingino boot successfully? [y/N]'): status.write_text('flash verified; first boot user confirmed\n')
 
-p=argparse.ArgumentParser(description='Automated Tapo C100 UART/SD installer v4.14'); p.add_argument('--port',default='/dev/ttyUSB0'); p.add_argument('--verbose',action='store_true',help='Show raw UART responses'); p.add_argument('--recover-backup',metavar='PENDING_DIR',help='Recover an already-written backup without UART or flashing'); p.add_argument('--resume-flash',metavar='RUN_DIR',help='Resume a verified archive using a freshly inserted disposable installation SD'); args=p.parse_args(); VERBOSE=args.verbose
+p=argparse.ArgumentParser(description='Automated Tapo C100 UART/SD installer v4.18'); p.add_argument('--port',default='/dev/ttyUSB0'); p.add_argument('--verbose',action='store_true',help='Show raw UART responses'); modes=p.add_mutually_exclusive_group(); modes.add_argument('--skipbackup',action='store_true',help='Skip factory backup; still check hardware and flash CRC before preparing SD'); modes.add_argument('--recover-backup',metavar='PENDING_DIR',help='Recover an already-written backup without UART or flashing'); modes.add_argument('--resume-flash',metavar='RUN_DIR',help='Resume a verified archive using a freshly inserted disposable installation SD'); args=p.parse_args(); VERBOSE=args.verbose
 try:
 	private(ROOT)
 	if args.recover_backup:
@@ -455,7 +520,7 @@ try:
 	if args.resume_flash:
 		resume_flash(args.port,args.resume_flash); storage_summary('Flash verified; see first-boot confirmation above'); sys.exit(0)
 	while True:
-		one(args.port)
+		one(args.port,skipbackup=args.skipbackup)
 		storage_summary('Flash verified; see first-boot confirmation above')
 		if not yesno('Process another camera? [y/N]'): break
 except (Exception,KeyboardInterrupt) as e:
