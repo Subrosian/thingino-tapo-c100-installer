@@ -22,7 +22,7 @@ AI-generated code can contain bugs or incorrect assumptions. Review the source a
 
 ## Features
 
-- Interactive hardware revision selection, pinned firmware release selection for supported 4.X cameras and automatic firmware download.
+- Interactive hardware revision selection, pinned firmware release selection for all supported cameras and automatic firmware download.
 - Firmware caching and verification against upstream SHA-256 checksums.
 - Automatic U-Boot interruption and command execution over UART.
 - Full 8 MiB factory SPI flash backup, with camera-to-host CRC32 verification and a saved SHA-256 checksum.
@@ -97,7 +97,7 @@ To specify a different serial port or enable verbose UART output:
 
 ### Installation workflow
 
-1. Select the camera's hardware revision and, for supported 4.X cameras, the firmware release. Normal runs always back up and flash.
+1. Select the camera's hardware revision and the firmware release. Normal runs always back up and flash.
 2. Connect UART, insert a disposable microSD card into the powered-off camera and follow the power-on prompt. Type `BACKUP` when requested; the card's contents will be destroyed.
 3. The installer interrupts U-Boot, reads the factory flash, calculates its CRC32, erases the 8 MiB raw backup region on the SD card, checks the erase response and writes the backup to that region. This is not a full-card erase.
 4. Power off the camera and move the SD card to the computer. The installer automatically detects and verifies the backup.
@@ -114,9 +114,14 @@ The installer is automated, not unattended: physical card transfers, power cycli
 | Release | Supported selection | Recommendation |
 | --- | --- | --- |
 | `firmware-2026-11-05` | All listed revisions | Normal pinned stable option; default for 5.X. The T31 image failed to mount its writable overlay on a tested v4.60 (256 KiB data, four 64 KiB erase blocks). |
-| `firmware-2026-09-10` | 4.20, 4.26, 4.60, 4.80 | Default alternative for 4.X. The T31 image has a verified 448 KiB data partition (seven 64 KiB erase blocks), but successful runtime operation has not yet been verified. |
+| `firmware-2026-08-14` | 4.20, 4.26, 4.60, 4.80 | Option 2: recommended stable alternative; 704 KiB (11 blocks). |
+| `firmware-2026-12-13` | All listed revisions | Option 3 for 4.X, option 2 for 5.X; newest pinned stable. T31 image has only 256 KiB (four blocks); not recommended for affected 4.X. Runtime on 5.X is unverified. |
+| `master-2026-12-04` | 4.20, 4.26, 4.60, 4.80 | Option 4: recommended default for 4.X; development build, 768 KiB (12 blocks). |
+| `firmware-2026-09-10` | 4.20, 4.26, 4.60, 4.80 | Option 5: legacy stable alternative; 448 KiB (seven blocks). A network watchdog reboot was observed during testing. |
 
-The menu appears after hardware selection for 4.X; pressing Enter selects the September alternative. The November option remains available with a warning. The installer explains why the alternative is recommended: the November T31 image leaves only four 64 KiB erase blocks, below the five-block JFFS2 mount minimum observed on v4.60. This caused a read-only root filesystem with no persistent overlay. The September image allocates seven blocks (448 KiB). It is a precautionary default for other supported 4.X revisions sharing the same image, not a confirmed runtime fix. The September asset has been downloaded and inspected, but its upstream checksum sidecar availability has not been independently tested. Both releases retain the mandatory upstream checksum verification; missing checksums stop installation before camera access. Firmware caches are separated by release. This is not a reflash or stock restoration feature; use normal installation only on factory-firmware cameras.
+The menu appears after hardware selection. For 4.X, pressing Enter selects December 4 development (option 4); August 14 stable (option 2) is the recommended stable fallback. For 5.X, pressing Enter selects November 5 (option 1), or choose December 13 (option 2). November and December stable T31 images leave only four 64 KiB erase blocks, below the five-block JFFS2 mount minimum observed on v4.60. This caused a read-only root filesystem with no persistent overlay. Local firmware scanner results show 12 blocks for December 4 development and 11 for August 14 stable. These are layout checks, not hardware runtime validation. Development firmware may have regressions; the recommendation for other supported 4.X revisions is precautionary. The new options' upstream checksum sidecars have not been independently tested. All releases retain mandatory upstream checksum verification; missing checksums stop installation before camera access. Firmware caches are separated by release. This is not a dedicated reflash or stock restoration feature; use normal installation only on factory-firmware cameras.
+
+Related references: [Thingino December 4 development release notes (commit `66bb014`, JFFS2 erase-block sizing)](https://newreleases.io/project/github/themactep/thingino-firmware/release/master-2026-12-04) and [OpenWrt explanation of the JFFS2 “Too few erase blocks” error](https://openwrt.org/faq/too_few_erase_blocks). The development-branch fix does not establish that the pinned stable images contain it.
 
 ### First boot
 
@@ -142,7 +147,7 @@ Backups are stored privately under `~/thingino-backups/`, organized by detected 
         └── status.txt
 ```
 
-Recovery-only archives do not include the installation firmware files. Interrupted runs may leave `.pending-*` directories. In v4.15 the release is selected from pinned versions, not automatically updated to the newest release. Resume uses the original archived firmware URL, including for archives created before v4.15.
+Recovery-only archives do not include the installation firmware files. Interrupted runs may leave `.pending-*` directories. The release is selected from pinned versions, not automatically updated to the newest release. Resume uses the original archived firmware URL, including for archives created before v4.15.
 
 | File | Contents |
 | --- | --- |
@@ -234,7 +239,3 @@ Test one camera of each revision before processing a large batch.
 - OpenAI ChatGPT — AI-assisted implementation, revisions and documentation.
 
 This project is independent and is not endorsed by or affiliated with TP-Link, Thingino or Echo Dot Assist. Please direct installer-specific issues to the [GitHub issue tracker](https://github.com/Subrosian/thingino-tapo-c100-installer/issues) and firmware-specific issues to the appropriate upstream project.
-
-### v4.18: Thingino autoboot detection
-
-The installer recognizes both the factory `Autobooting` countdown (sends `slp`) and the Thingino `Press Ctrl-C now to interrupt boot` countdown (sends the serial Ctrl-C byte). It still requires the expected U-Boot prompt, command checks and RAM profile checks before proceeding. If Linux starts before interruption, the installer stops and requests a power-cycle retry. Tested with simulated serial input; reflashing from Thingino U-Boot still requires physical validation.
