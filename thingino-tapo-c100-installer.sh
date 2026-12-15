@@ -35,6 +35,9 @@ N=8388608
 ROOT=pathlib.Path.home()/'thingino-backups'
 STABLE_TAG='firmware-2026-11-05'
 ALTERNATIVE_TAG='firmware-2026-09-10'
+AUGUST_TAG='firmware-2026-08-14'
+DEVELOPMENT_TAG='master-2026-12-04'
+LATEST_TAG='firmware-2026-12-13'
 BASE='https://github.com/themactep/thingino-firmware/releases/download/'
 TTY=os.fdopen(3,'r')
 PROMPT=re.compile(rb'(?m)^(?:[\w .:/()-]{0,55})[>#] ?\s*\Z')
@@ -109,32 +112,47 @@ def private(p):
 
 def select_release(rev):
 	if not rev.startswith('4.'):
-		info('Firmware release: '+STABLE_TAG+' (normal stable profile)')
-		return STABLE_TAG
+		info('Select firmware release:')
+		info('1) November 5, 2026 — normal stable (default)')
+		info('2) December 13, 2026 — newest stable (runtime not yet verified on 5.X)')
+		while True:
+			choice=ask('Firmware release [1/2, default 1]:')
+			if choice in ('','1'): return STABLE_TAG
+			if choice=='2': return LATEST_TAG
+			info('Enter 1 or 2, or CANCEL to abort.')
 	info('Select firmware release:')
-	info('1) November 5, 2026 — normal stable (256 KiB data on tested T31 image; overlay failed on v4.60)')
-	info('2) September 10, 2026 — recommended alternative (448 KiB data; runtime not yet verified)')
-	info('Why the alternative? The November T31 image leaves only four 64 KiB erase blocks (256 KiB).')
+	info('1) November 5, 2026 — original stable (256 KiB data; overlay failed on tested v4.60)')
+	info('2) August 14, 2026 — recommended stable alternative (704 KiB data)')
+	info('3) December 13, 2026 — newest pinned stable (256 KiB data; same JFFS2 space problem)')
+	info('4) December 4, 2026 — recommended development build (768 KiB data; default)')
+	info('5) September 10, 2026 — legacy stable alternative (448 KiB data)')
+	info('Why the alternatives? November and December stable T31 images leave only four 64 KiB erase blocks (256 KiB).')
 	info('On a tested v4.60, JFFS2 refused to mount, leaving the root filesystem read-only and preventing persistent settings.')
-	info('September allocates seven blocks (448 KiB), above the five-block mount minimum.')
-	info('Recommended for v4.60; precautionary default for other supported 4.X revisions using the same image.')
-	info('September runtime and settings persistence have not yet been verified on hardware.')
+	info('December 4 development allocates 12 blocks; August 14 stable allocates 11, above the five-block mount minimum.')
+	info('Recommended for v4.60; precautionary default for other supported 4.X revisions sharing the same image.')
+	info('Partition checks passed for options 2 and 4; runtime and persistence remain unverified. Development builds may have regressions.')
+	info('September 10 has seven blocks but a network watchdog reboot was observed during testing.')
 	while True:
-		choice=ask('Firmware release [1/2, default 2]:')
+		choice=ask('Firmware release [1/2/3/4/5, default 4]:')
 		if choice=='1':
 			info('Warning: November T31 image has insufficient JFFS2 space on tested v4.60.')
 			return STABLE_TAG
-		if choice in ('','2'): return ALTERNATIVE_TAG
-		info('Enter 1 or 2, or CANCEL to abort.')
+		if choice=='2': return AUGUST_TAG
+		if choice=='3':
+			info('WARNING: December stable T31 image also allocates only four 64 KiB data blocks; persistent settings are expected to fail on the tested v4.60 geometry.')
+			return LATEST_TAG
+		if choice in ('','4'): return DEVELOPMENT_TAG
+		if choice=='5': return ALTERNATIVE_TAG
+		info('Enter 1, 2, 3, 4 or 5, or CANCEL to abort.')
 
 def archived_release(meta,name):
-	allowed=(STABLE_TAG,ALTERNATIVE_TAG) if meta['variant']=='t31l_sc2336_rtl8188ftv' else (STABLE_TAG,)
+	allowed=(STABLE_TAG,ALTERNATIVE_TAG,LATEST_TAG,AUGUST_TAG,DEVELOPMENT_TAG) if meta['variant']=='t31l_sc2336_rtl8188ftv' else (STABLE_TAG,LATEST_TAG)
 	matches=[tag for tag in allowed if meta['firmware_url']==BASE+tag+'/'+name]
 	require(len(matches)==1,'Unknown or mismatched archived firmware URL')
 	return matches[0]
 
 def firmware(name,tag):
-	require(tag in (STABLE_TAG,ALTERNATIVE_TAG),'Unknown firmware release')
+	require(tag in (STABLE_TAG,ALTERNATIVE_TAG,LATEST_TAG,AUGUST_TAG,DEVELOPMENT_TAG),'Unknown firmware release')
 	cache=ROOT/'.firmware-cache'/tag
 	private(cache)
 	url=BASE+tag+'/'+name
@@ -509,7 +527,7 @@ def finish(port,work,mac,stock,stock_crc,data,d,resuming=False,skipbackup=False)
 	print('Connect to Thingino Wi-Fi and open http://172.16.0.1. '+('Use the physical label MAC in Settings > Network if desired; no MAC was archived.' if skipbackup else 'Restore label MAC '+mac+' in Settings > Network if desired.'))
 	if yesno('Did Thingino boot successfully? [y/N]'): status.write_text('flash verified; first boot user confirmed\n')
 
-p=argparse.ArgumentParser(description='Automated Tapo C100 UART/SD installer v4.18'); p.add_argument('--port',default='/dev/ttyUSB0'); p.add_argument('--verbose',action='store_true',help='Show raw UART responses'); modes=p.add_mutually_exclusive_group(); modes.add_argument('--skipbackup',action='store_true',help='Skip factory backup; still check hardware and flash CRC before preparing SD'); modes.add_argument('--recover-backup',metavar='PENDING_DIR',help='Recover an already-written backup without UART or flashing'); modes.add_argument('--resume-flash',metavar='RUN_DIR',help='Resume a verified archive using a freshly inserted disposable installation SD'); args=p.parse_args(); VERBOSE=args.verbose
+p=argparse.ArgumentParser(description='Automated Tapo C100 UART/SD installer v4.20'); p.add_argument('--port',default='/dev/ttyUSB0'); p.add_argument('--verbose',action='store_true',help='Show raw UART responses'); modes=p.add_mutually_exclusive_group(); modes.add_argument('--skipbackup',action='store_true',help='Skip factory backup; still check hardware and flash CRC before preparing SD'); modes.add_argument('--recover-backup',metavar='PENDING_DIR',help='Recover an already-written backup without UART or flashing'); modes.add_argument('--resume-flash',metavar='RUN_DIR',help='Resume a verified archive using a freshly inserted disposable installation SD'); args=p.parse_args(); VERBOSE=args.verbose
 try:
 	private(ROOT)
 	if args.recover_backup:
