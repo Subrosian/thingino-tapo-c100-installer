@@ -132,7 +132,7 @@ Backups are stored privately under `~/thingino-backups/`, organized by detected 
         └── status.txt
 ```
 
-Recovery-only archives do not include the installation firmware files. Interrupted runs may leave `.pending-*` directories. The release is pinned to `firmware-2026-11-05` in v4.12, not automatically updated to the newest release.
+Recovery-only archives do not include the installation firmware files. Interrupted runs may leave `.pending-*` directories. The release is pinned to `firmware-2026-11-05` in v4.14, not automatically updated to the newest release.
 
 | File | Contents |
 | --- | --- |
@@ -194,6 +194,8 @@ This is backup-only recovery and requires a pending archive with a UART log conf
 - The script does not provide automated restoration of the factory firmware.
 
 ### Testing status
+
+Recognized model-only SPI flash responses include XM25QH64C, EN25QX64A and EN25QH64 (8 MiB). The T31 profile uses a lower firmware RAM buffer (`0x81000000`) after checking the reported bootloader RAM reservations; this is an installer-specific deviation from the upstream guide and has not been hardware-tested. The T23 profile retains `0x82000000`. Known default bootloader MACs are excluded from automatic detection. Unexpected UART responses are printed even without `--verbose`. Starting in v4.14, a copyable camera storage diagnostics summary is printed after each completed camera and on errors once camera details are available. It includes the detected SPI flash model, manufacturer ID, capacity (reported or inferred from a recognized model), probe result, storage-related UART lines and log path. Unknown models remain subject to the existing compatibility check.
 
 Development has included iterative testing with a physical C100 v5.6 and corrections based on actual U-Boot and Linux SD card errors. Full end-to-end success across all listed hardware revisions has not been established. Automatic MAC detection is heuristic; a unique candidate is accepted without a prompt, but should be checked against the camera label. Checksums and read-back checks reduce risk but do not guarantee successful booting or hardware compatibility.
 
